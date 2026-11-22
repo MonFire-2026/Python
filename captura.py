@@ -1,14 +1,18 @@
 import os
 import time
+from datetime import datetime
 
 import mysql.connector
 import psutil
+import requests
 from rich import print
 
 
 CODIGOS_PYTHON = ("CPU_USO", "RAM_USO", "DISCO_USO")
 INTERVALO_CAPTURA = 2
-ids_configuracao = {}
+configuracoes = {}
+estados_alerta = {}
+PESO_NIVEL = {"Normal": 0, "Atenção": 1, "Crítico": 2}
 
 
 def inteiro_positivo_do_ambiente(nome):
@@ -46,10 +50,31 @@ def preparar_leitura_do_host():
 def carregar_configuracoes(cursor, maquina_id):
     cursor.execute(
         """
-        SELECT cm.id, tc.codigo
+        SELECT
+            cm.id,
+            tc.codigo,
+            atencao.limite,
+            critico.limite,
+            m.nome,
+            e.unidade,
+            tc.nome,
+            mc.unidade_medida
         FROM configuracao_maquina AS cm
+        INNER JOIN maquina AS m ON m.id = cm.fk_maquina
+        INNER JOIN empresa AS e ON e.id = m.fk_empresa
         INNER JOIN componente AS comp ON comp.id = cm.fk_componente
         INNER JOIN tipo_componente AS tc ON tc.id = comp.fk_tipo_componente
+        INNER JOIN metrica_componente AS mc ON mc.id = tc.fk_metrica_componente
+        INNER JOIN nivel_alerta AS nivel_atencao
+            ON nivel_atencao.estado = 'Atenção'
+        INNER JOIN metrica_alerta AS atencao
+            ON atencao.fk_configuracao_maquina = cm.id
+            AND atencao.fk_nivel_alerta = nivel_atencao.id
+        INNER JOIN nivel_alerta AS nivel_critico
+            ON nivel_critico.estado = 'Crítico'
+        INNER JOIN metrica_alerta AS critico
+            ON critico.fk_configuracao_maquina = cm.id
+            AND critico.fk_nivel_alerta = nivel_critico.id
         WHERE cm.fk_maquina = %s
             AND cm.ativa = 1
             AND comp.status_atividade = 1
@@ -58,15 +83,81 @@ def carregar_configuracoes(cursor, maquina_id):
         (maquina_id,),
     )
 
-    ids_configuracao.clear()
-    ids_configuracao.update({
-        codigo: configuracao_id
-        for configuracao_id, codigo in cursor.fetchall()
-    })
+    configuracoes.clear()
+    for linha in cursor.fetchall():
+        configuracao_id, codigo, limite_atencao, limite_critico = linha[:4]
+        nome_maquina, nome_empresa, nome_componente, unidade = linha[4:]
+
+        configuracoes[codigo] = {
+            "id": configuracao_id,
+            "limite_atencao": float(limite_atencao),
+            "limite_critico": float(limite_critico),
+            "nome_maquina": nome_maquina,
+            "nome_empresa": nome_empresa,
+            "nome_componente": nome_componente,
+            "unidade": unidade,
+        }
 
 
 def buscar_configuracao(codigo):
-    return ids_configuracao.get(codigo)
+    return configuracoes.get(codigo)
+
+
+def classificar_captura(valor, configuracao):
+    if valor >= configuracao["limite_critico"]:
+        return "Crítico"
+    if valor >= configuracao["limite_atencao"]:
+        return "Atenção"
+    return "Normal"
+
+
+def montar_mensagem_slack(codigo, valor, configuracao, nivel):
+    simbolo = "🔴" if nivel == "Crítico" else "🟡"
+    limite = configuracao[
+        "limite_critico" if nivel == "Crítico" else "limite_atencao"
+    ]
+
+    return "\n".join([
+        f"{simbolo} *Alerta {nivel} - MonFire*",
+        f"*Empresa:* {configuracao['nome_empresa']}",
+        f"*Máquina:* {configuracao['nome_maquina']}",
+        f"*Componente:* {configuracao['nome_componente']} ({codigo})",
+        f"*Valor capturado:* {valor:.2f} {configuracao['unidade']}",
+        f"*Limite atingido:* {limite:.2f} {configuracao['unidade']}",
+        f"*Data e hora:* {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
+    ])
+
+
+def enviar_alerta_slack(webhook, mensagem):
+    try:
+        resposta = requests.post(webhook, json={"text": mensagem}, timeout=5)
+        resposta.raise_for_status()
+        return True
+    except requests.RequestException as erro:
+        print(f"[bold red]Erro ao enviar alerta ao Slack: {erro}[/bold red]")
+        return False
+
+
+def verificar_alertas(leituras, webhook):
+    for codigo, valor in leituras:
+        configuracao = buscar_configuracao(codigo)
+        if configuracao is None:
+            continue
+
+        nivel_atual = classificar_captura(valor, configuracao)
+        nivel_anterior = estados_alerta.get(codigo, "Normal")
+        piorou = PESO_NIVEL[nivel_atual] > PESO_NIVEL[nivel_anterior]
+
+        if piorou and nivel_atual != "Normal":
+            mensagem = montar_mensagem_slack(
+                codigo, valor, configuracao, nivel_atual
+            )
+            if not enviar_alerta_slack(webhook, mensagem):
+                continue
+
+            print(f"[bold yellow]Alerta {nivel_atual} enviado ao Slack.[/bold yellow]")
+
+        estados_alerta[codigo] = nivel_atual
 
 
 def caminho_disco_monitorado():
@@ -108,7 +199,7 @@ def Disco():
 
 def banco(conexao, cursor, leituras):
     registros = [
-        (valor, buscar_configuracao(codigo))
+        (valor, buscar_configuracao(codigo)["id"])
         for codigo, valor in leituras
         if buscar_configuracao(codigo) is not None
     ]
@@ -126,6 +217,7 @@ def banco(conexao, cursor, leituras):
 
 def main():
     maquina_id = inteiro_positivo_do_ambiente("MAQUINA_ID")
+    slack_webhook = os.getenv("SLACK_WEBHOOK_URL", "").strip()
     preparar_leitura_do_host()
 
     conexao = conectar_banco()
@@ -133,8 +225,10 @@ def main():
 
     try:
         carregar_configuracoes(cursor, maquina_id)
-        codigos = ", ".join(ids_configuracao) if ids_configuracao else "nenhuma"
+        codigos = ", ".join(configuracoes) if configuracoes else "nenhuma"
         print(f"[bold cyan]Máquina {maquina_id} | Métricas Python: {codigos}[/bold cyan]")
+        if not slack_webhook:
+            print("[yellow]SLACK_WEBHOOK_URL não configurada. Alertas desativados.[/yellow]")
 
         while True:
             try:
@@ -143,6 +237,8 @@ def main():
 
                 if quantidade:
                     print(f"[blue]{quantidade} captura(s) salva(s).[/blue]\n")
+                    if slack_webhook:
+                        verificar_alertas(leituras, slack_webhook)
                 else:
                     print("[yellow]Nenhuma métrica de CPU, RAM ou Disco foi configurada.[/yellow]\n")
             except mysql.connector.Error as erro:
