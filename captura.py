@@ -4,8 +4,9 @@ from datetime import datetime
 
 import mysql.connector
 import psutil
-import requests
 from rich import print
+from slack_sdk import WebClient
+from slack_sdk.errors import SlackApiError
 
 
 CODIGOS_PYTHON = ("CPU_USO", "RAM_USO", "DISCO_USO")
@@ -128,17 +129,23 @@ def montar_mensagem_slack(codigo, valor, configuracao, nivel):
     ])
 
 
-def enviar_alerta_slack(webhook, mensagem):
+def enviar_alerta_slack(cliente_slack, canal_slack, mensagem):
     try:
-        resposta = requests.post(webhook, json={"text": mensagem}, timeout=5)
-        resposta.raise_for_status()
+        resposta = cliente_slack.chat_postMessage(
+            channel=canal_slack,
+            text=mensagem,
+        )
         return True
-    except requests.RequestException as erro:
-        print(f"[bold red]Erro ao enviar alerta ao Slack: {erro}[/bold red]")
+    except SlackApiError as erro:
+        detalhe = erro.response.get("error", "erro desconhecido")
+        print(f"[bold red]Erro retornado pelo Slack: {detalhe}[/bold red]")
+        return False
+    except Exception as erro:
+        print(f"[bold red]Erro de conexão com o Slack: {erro}[/bold red]")
         return False
 
 
-def verificar_alertas(leituras, webhook):
+def verificar_alertas(leituras, cliente_slack, canal_slack):
     for codigo, valor in leituras:
         configuracao = buscar_configuracao(codigo)
         if configuracao is None:
@@ -152,7 +159,7 @@ def verificar_alertas(leituras, webhook):
             mensagem = montar_mensagem_slack(
                 codigo, valor, configuracao, nivel_atual
             )
-            if not enviar_alerta_slack(webhook, mensagem):
+            if not enviar_alerta_slack(cliente_slack, canal_slack, mensagem):
                 continue
 
             print(f"[bold yellow]Alerta {nivel_atual} enviado ao Slack.[/bold yellow]")
@@ -217,7 +224,13 @@ def banco(conexao, cursor, leituras):
 
 def main():
     maquina_id = inteiro_positivo_do_ambiente("MAQUINA_ID")
-    slack_webhook = os.getenv("SLACK_WEBHOOK_URL", "").strip()
+    slack_bot_token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    slack_channel_id = os.getenv("SLACK_CHANNEL_ID", "").strip()
+    cliente_slack = None
+
+    if slack_bot_token and slack_channel_id:
+        cliente_slack = WebClient(token=slack_bot_token)
+
     preparar_leitura_do_host()
 
     conexao = conectar_banco()
@@ -227,8 +240,11 @@ def main():
         carregar_configuracoes(cursor, maquina_id)
         codigos = ", ".join(configuracoes) if configuracoes else "nenhuma"
         print(f"[bold cyan]Máquina {maquina_id} | Métricas Python: {codigos}[/bold cyan]")
-        if not slack_webhook:
-            print("[yellow]SLACK_WEBHOOK_URL não configurada. Alertas desativados.[/yellow]")
+        if cliente_slack is None:
+            print(
+                "[yellow]SLACK_BOT_TOKEN ou SLACK_CHANNEL_ID não configurado. "
+                "Alertas desativados.[/yellow]"
+            )
 
         while True:
             try:
@@ -237,8 +253,12 @@ def main():
 
                 if quantidade:
                     print(f"[blue]{quantidade} captura(s) salva(s).[/blue]\n")
-                    if slack_webhook:
-                        verificar_alertas(leituras, slack_webhook)
+                    if cliente_slack:
+                        verificar_alertas(
+                            leituras,
+                            cliente_slack,
+                            slack_channel_id,
+                        )
                 else:
                     print("[yellow]Nenhuma métrica de CPU, RAM ou Disco foi configurada.[/yellow]\n")
             except mysql.connector.Error as erro:
