@@ -72,13 +72,13 @@ CREATE TABLE maquina (
 CREATE TABLE codigo_ativacao (
     id INT PRIMARY KEY AUTO_INCREMENT,
     codigo_hash CHAR(64) NOT NULL UNIQUE,
-    dtHr_geracao DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    dtHr_expiracao DATETIME NOT NULL,
+    dtHr_ativacao DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    dtHr_inativacao DATETIME NOT NULL,
     fk_maquina INT NOT NULL UNIQUE,
     CONSTRAINT fk_codigo_ativacao_maquina
         FOREIGN KEY (fk_maquina) REFERENCES maquina(id),
     CONSTRAINT ck_codigo_ativacao_validade
-        CHECK (dtHr_expiracao > dtHr_geracao)
+        CHECK (dtHr_inativacao > dtHr_ativacao)
 );
 
 CREATE TABLE nivel_alerta (
@@ -312,7 +312,7 @@ BEGIN
     INNER JOIN maquina AS m ON m.id = ca.fk_maquina
     WHERE ca.codigo_hash = SHA2(TRIM(p_codigo_ativacao), 256)
         AND m.situacao = 'PENDENTE'
-        AND ca.dtHr_expiracao >= CURRENT_TIMESTAMP
+        AND ca.dtHr_inativacao >= CURRENT_TIMESTAMP
     LIMIT 1
     FOR UPDATE;
 
