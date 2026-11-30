@@ -3,7 +3,10 @@ import time
 
 import mysql.connector
 import psutil
+from dotenv import load_dotenv
 from rich import print
+
+load_dotenv()   
 
 
 CODIGOS_PYTHON = ("CPU_USO", "RAM_USO", "DISCO_USO")
