@@ -13,11 +13,16 @@ from rich import print
 load_dotenv()   
 
 
-CODIGOS_PYTHON = ("CPU_USO", "RAM_USO", "DISCO_USO")
+CODIGOS_PYTHON = (
+    "CPU_USO", "RAM_USO", "DISCO_USO", "DISCO_TOTAL",
+    "DISCO_DISPONIVEL", "DISCO_EM_USO", "DISCO_LEITURA",
+    "DISCO_ESCRITA", "DISCO_LATENCIA",
+)
 INTERVALO_CAPTURA = 2
 configuracoes = {}
 estados_alerta = {}
 PESO_NIVEL = {"Normal": 0, "Atenção": 1, "Crítico": 2}
+ultima_io_disco = None
 
 
 def inteiro_positivo_do_ambiente(nome):
@@ -70,20 +75,22 @@ def carregar_configuracoes(cursor, maquina_id):
         INNER JOIN componente AS comp ON comp.id = cm.fk_componente
         INNER JOIN tipo_componente AS tc ON tc.id = comp.fk_tipo_componente
         INNER JOIN metrica_componente AS mc ON mc.id = tc.fk_metrica_componente
-        INNER JOIN nivel_alerta AS nivel_atencao
+        LEFT JOIN nivel_alerta AS nivel_atencao
             ON nivel_atencao.estado = 'Atenção'
-        INNER JOIN metrica_alerta AS atencao
+        LEFT JOIN metrica_alerta AS atencao
             ON atencao.fk_configuracao_maquina = cm.id
             AND atencao.fk_nivel_alerta = nivel_atencao.id
-        INNER JOIN nivel_alerta AS nivel_critico
+        LEFT JOIN nivel_alerta AS nivel_critico
             ON nivel_critico.estado = 'Crítico'
-        INNER JOIN metrica_alerta AS critico
+        LEFT JOIN metrica_alerta AS critico
             ON critico.fk_configuracao_maquina = cm.id
             AND critico.fk_nivel_alerta = nivel_critico.id
         WHERE cm.fk_maquina = %s
             AND cm.ativa = 1
             AND comp.status_atividade = 1
-            AND tc.codigo IN ('CPU_USO', 'RAM_USO', 'DISCO_USO')
+            AND tc.codigo IN ('CPU_USO', 'RAM_USO', 'DISCO_USO', 'DISCO_TOTAL',
+                'DISCO_DISPONIVEL', 'DISCO_EM_USO', 'DISCO_LEITURA',
+                'DISCO_ESCRITA', 'DISCO_LATENCIA')
         """,
         (maquina_id,),
     )
@@ -95,8 +102,8 @@ def carregar_configuracoes(cursor, maquina_id):
 
         configuracoes[codigo] = {
             "id": configuracao_id,
-            "limite_atencao": float(limite_atencao),
-            "limite_critico": float(limite_critico),
+            "limite_atencao": float(limite_atencao) if limite_atencao is not None else None,
+            "limite_critico": float(limite_critico) if limite_critico is not None else None,
             "nome_maquina": nome_maquina,
             "nome_empresa": nome_empresa,
             "nome_componente": nome_componente,
@@ -109,9 +116,9 @@ def buscar_configuracao(codigo):
 
 
 def classificar_captura(valor, configuracao):
-    if valor >= configuracao["limite_critico"]:
+    if configuracao["limite_critico"] is not None and valor >= configuracao["limite_critico"]:
         return "Crítico"
-    if valor >= configuracao["limite_atencao"]:
+    if configuracao["limite_atencao"] is not None and valor >= configuracao["limite_atencao"]:
         return "Atenção"
     return "Normal"
 
@@ -187,6 +194,57 @@ def caminho_disco_monitorado():
     return "/"
 
 
+def leituras_disco():
+    """Retorna capacidade em GB, uso em %, taxas em MB/s e latência média em ms."""
+    global ultima_io_disco
+    resultado = []
+    if any(buscar_configuracao(c) is not None for c in
+           ("DISCO_USO", "DISCO_TOTAL", "DISCO_DISPONIVEL", "DISCO_EM_USO")):
+        uso = psutil.disk_usage(caminho_disco_monitorado())
+        gb = 1024 ** 3
+        valores = {
+            "DISCO_USO": uso.percent,
+            "DISCO_TOTAL": uso.total / gb,
+            "DISCO_DISPONIVEL": uso.free / gb,
+            "DISCO_EM_USO": uso.used / gb,
+        }
+        resultado.extend((codigo, valores[codigo]) for codigo in valores
+                         if buscar_configuracao(codigo) is not None)
+
+    codigos_io = ("DISCO_LEITURA", "DISCO_ESCRITA", "DISCO_LATENCIA")
+    if not any(buscar_configuracao(c) is not None for c in codigos_io):
+        return resultado
+
+    atual = psutil.disk_io_counters()
+    if atual is None:
+        return resultado
+    agora = time.monotonic()
+    anterior = ultima_io_disco
+    ultima_io_disco = (agora, atual)
+    if anterior is None:
+        return resultado
+
+    intervalo = agora - anterior[0]
+    if intervalo <= 0:
+        return resultado
+    previo = anterior[1]
+    delta_leitura = max(0, atual.read_bytes - previo.read_bytes)
+    delta_escrita = max(0, atual.write_bytes - previo.write_bytes)
+    valores_io = {
+        "DISCO_LEITURA": delta_leitura / intervalo / (1024 ** 2),
+        "DISCO_ESCRITA": delta_escrita / intervalo / (1024 ** 2),
+    }
+    operacoes = max(0, atual.read_count - previo.read_count) + max(0, atual.write_count - previo.write_count)
+    tempo_io = max(0, atual.read_time - previo.read_time) + max(0, atual.write_time - previo.write_time)
+    if operacoes:
+        valores_io["DISCO_LATENCIA"] = tempo_io / operacoes
+    resultado.extend((codigo, valores_io[codigo]) for codigo in valores_io
+                     if buscar_configuracao(codigo) is not None)
+    if "DISCO_LATENCIA" in valores_io and buscar_configuracao("DISCO_LATENCIA") is not None:
+        resultado.append(("DISCO_LATENCIA", valores_io["DISCO_LATENCIA"]))
+    return resultado
+
+
 def CPU():
     if buscar_configuracao("CPU_USO") is None:
         return None
@@ -206,12 +264,10 @@ def RAM():
 
 
 def Disco():
-    if buscar_configuracao("DISCO_USO") is None:
-        return None
-
-    porcentagem_de_uso_disco = psutil.disk_usage(caminho_disco_monitorado()).percent
-    print(f"Disco: [green]{porcentagem_de_uso_disco:.2f}%[/green]")
-    return "DISCO_USO", porcentagem_de_uso_disco
+    leituras = leituras_disco()
+    for codigo, valor in leituras:
+        print(f"{codigo}: [green]{valor:.2f}[/green]")
+    return leituras
 
 
 def banco(conexao, cursor, leituras):
@@ -253,7 +309,8 @@ def main():
 
         while True:
             try:
-                leituras = [leitura for leitura in (CPU(), RAM(), Disco()) if leitura]
+                leituras = [leitura for leitura in (CPU(), RAM()) if leitura]
+                leituras.extend(Disco())
                 quantidade = banco(conexao, cursor, leituras)
 
                 if quantidade:
