@@ -87,7 +87,6 @@ CREATE TABLE codigo_ativacao (
         FOREIGN KEY (fk_maquina) REFERENCES maquina(id),
     CONSTRAINT ck_codigo_ativacao_validade
         CHECK (dtHr_inativacao > dtHr_ativacao)
-        CHECK (dtHr_inativacao > dtHr_ativacao)
 );
 
 CREATE TABLE nivel_alerta (
@@ -618,7 +617,7 @@ SET @id_maquina_disco = (
 
 START TRANSACTION;
 
--- CADASTRAR AS CINCO METRICAS
+-- CADASTRAR AS TRES METRICAS
 
 INSERT INTO metrica_componente
     (nome, unidade_medida, especificacao)
@@ -633,12 +632,6 @@ FROM (
     UNION ALL
     SELECT 'Latência', 'ms',
         'Latência média por operação de disco'
-    UNION ALL
-    SELECT 'Temperatura', '°C',
-        'Temperatura do disco'
-    UNION ALL
-    SELECT 'Saúde', 'status',
-        'S.M.A.R.T.: 1 = saudável, 0 = falha'
 ) AS novas
 WHERE NOT EXISTS (
     SELECT 1
@@ -659,10 +652,6 @@ FROM (
     SELECT 'DISCO_ESCRITA', 'Escrita', 'MB/s'
     UNION ALL
     SELECT 'DISCO_LATENCIA', 'Latência', 'ms'
-    UNION ALL
-    SELECT 'DISCO_TEMPERATURA', 'Temperatura', '°C'
-    UNION ALL
-    SELECT 'DISCO_SMART', 'Saúde', 'status'
 ) AS novas
 INNER JOIN metrica_componente mc
     ON mc.nome = novas.metrica
@@ -683,9 +672,7 @@ FROM tipo_componente tc
 WHERE tc.codigo IN (
     'DISCO_LEITURA',
     'DISCO_ESCRITA',
-    'DISCO_LATENCIA',
-    'DISCO_TEMPERATURA',
-    'DISCO_SMART'
+    'DISCO_LATENCIA'
 )
 AND NOT EXISTS (
     SELECT 1
@@ -705,9 +692,7 @@ INNER JOIN tipo_componente tc
 WHERE tc.codigo IN (
     'DISCO_LEITURA',
     'DISCO_ESCRITA',
-    'DISCO_LATENCIA',
-    'DISCO_TEMPERATURA',
-    'DISCO_SMART'
+    'DISCO_LATENCIA'
 )
 AND @id_maquina_disco IS NOT NULL
 AND NOT EXISTS (
