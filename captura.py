@@ -14,7 +14,7 @@ load_dotenv()
 
 
 CODIGOS_PYTHON = (
-    "CPU_USO", "RAM_USO", "DISCO_USO", "DISCO_TOTAL",
+    "CPU_USO", "RAM_USO", "RAM_SWAP_ENTRADA", "RAM_SWAP_SAIDA", "RAM_PSI_SOME", "RAM_PSI_FULL","DISCO_USO", "DISCO_TOTAL",
     "DISCO_DISPONIVEL", "DISCO_EM_USO", "DISCO_LEITURA",
     "DISCO_ESCRITA", "DISCO_LATENCIA",
 )
@@ -23,6 +23,7 @@ configuracoes = {}
 estados_alerta = {}
 PESO_NIVEL = {"Normal": 0, "Atenção": 1, "Crítico": 2}
 ultima_io_disco = None
+leitura_swap_anterior = {}
 
 
 def inteiro_positivo_do_ambiente(nome):
@@ -88,7 +89,7 @@ def carregar_configuracoes(cursor, maquina_id):
         WHERE cm.fk_maquina = %s
             AND cm.ativa = 1
             AND comp.status_atividade = 1
-            AND tc.codigo IN ('CPU_USO', 'RAM_USO', 'DISCO_USO', 'DISCO_TOTAL',
+            AND tc.codigo IN ('CPU_USO', 'RAM_USO', 'RAM_SWAP_ENTRADA', 'RAM_SWAP_SAIDA', 'RAM_PSI_SOME', 'RAM_PSI_FULL', 'DISCO_USO', 'DISCO_TOTAL',
                 'DISCO_DISPONIVEL', 'DISCO_EM_USO', 'DISCO_LEITURA',
                 'DISCO_ESCRITA', 'DISCO_LATENCIA')
         """,
@@ -262,6 +263,56 @@ def RAM():
     print(f"RAM: [green]{porcentagem_de_uso_ram:.2f}%[/green]")
     return "RAM_USO", porcentagem_de_uso_ram
 
+def RAM_SWAP():
+    if (
+        buscar_configuracao("RAM_SWAP_ENTRADA") is None
+        and buscar_configuracao("RAM_SWAP_SAIDA") is None
+    ):
+        return []
+    
+    swap = psutil.swap_memory()
+    agora = time.monotonic()
+    anterior = leitura_swap_anterior.get("ultima")
+    leitura_swap_anterior["ultima"] = (agora, swap.sin, swap.sout)
+
+    if anterior is None or agora <= anterior[0]:
+        return []
+
+    segundos = agora - anterior[0]
+    entrada_mb_s = max(0.0, (swap.sin - anterior[1]) / (1024 * 1024) / segundos)
+    saida_mb_s = max(0.0, (swap.sout - anterior[2]) / (1024 * 1024) / segundos)
+
+    resultado = []
+    if buscar_configuracao("RAM_SWAP_ENTRADA") is not None:
+        resultado.append(("RAM_SWAP_ENTRADA", entrada_mb_s))
+    if buscar_configuracao("RAM_SWAP_SAIDA") is not None:
+        resultado.append(("RAM_SWAP_SAIDA", saida_mb_s))
+    return resultado
+
+def RAM_PSI():
+    if (
+        buscar_configuracao("RAM_PSI_SOME") is None
+        and buscar_configuracao("RAM_PSI_FULL") is None
+    ):
+        return []
+
+    caminho = os.path.join(getattr(psutil, "PROCFS_PATH", "/proc"), "pressure", "memory")
+    try:
+        with open(caminho, "r", encoding="utf-8") as arquivo:
+            linhas = arquivo.read().splitlines()
+    except OSError:
+        return []
+
+    leituras = []
+    for linha in linhas:
+        partes = linha.split()
+        if partes and partes[0] in ("some", "full"):
+            codigo = f"RAM_PSI_{partes[0].upper()}"
+            if buscar_configuracao(codigo) is not None:
+                avg10 = next(p.split("=")[1] for p in partes if p.startswith("avg10="))
+                leituras.append((codigo, float(avg10)))
+    return leituras
+
 
 def Disco():
     leituras = leituras_disco()
@@ -311,6 +362,8 @@ def main():
             try:
                 leituras = [leitura for leitura in (CPU(), RAM()) if leitura]
                 leituras.extend(Disco())
+                leituras.extend(RAM_SWAP())
+                leituras.extend(RAM_PSI())
                 quantidade = banco(conexao, cursor, leituras)
 
                 if quantidade:
