@@ -241,8 +241,6 @@ def leituras_disco():
         valores_io["DISCO_LATENCIA"] = tempo_io / operacoes
     resultado.extend((codigo, valores_io[codigo]) for codigo in valores_io
                      if buscar_configuracao(codigo) is not None)
-    if "DISCO_LATENCIA" in valores_io and buscar_configuracao("DISCO_LATENCIA") is not None:
-        resultado.append(("DISCO_LATENCIA", valores_io["DISCO_LATENCIA"]))
     return resultado
 
 
