@@ -12,6 +12,7 @@ from rich import print
 
 CODIGOS_PYTHON = ("CPU_USO", "RAM_USO", "DISCO_USO")
 INTERVALO_CAPTURA = 2
+JANELA_CPU_SEGUNDOS = 10
 configuracoes = {}
 estados_alerta = {}
 PESO_NIVEL = {"Normal": 0, "Atenção": 1, "Crítico": 2}
@@ -188,7 +189,7 @@ def CPU():
     if buscar_configuracao("CPU_USO") is None:
         return None
 
-    porcentagem_de_uso_cpu = psutil.cpu_percent(interval=0.1)
+    porcentagem_de_uso_cpu = psutil.cpu_percent(interval=JANELA_CPU_SEGUNDOS)
     print(f"CPU: [green]{porcentagem_de_uso_cpu:.2f}%[/green]")
     return "CPU_USO", porcentagem_de_uso_cpu
 
@@ -263,7 +264,9 @@ def main():
                 conexao.rollback()
                 print(f"[bold red]Erro ao salvar capturas: {erro}[/bold red]")
 
-            time.sleep(INTERVALO_CAPTURA)
+            # A leitura da CPU já aguarda dez segundos antes de salvar o ciclo.
+            if "CPU_USO" not in configuracoes:
+                time.sleep(INTERVALO_CAPTURA)
     except KeyboardInterrupt:
         print("\n[yellow]Coletor Python encerrado.[/yellow]")
     finally:
